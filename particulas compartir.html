@@ -1,0 +1,643 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Gather Desktop Video Kiosk</title>
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="Gather Desktop Video Kiosk" />
+  <meta property="og:description" content="Instalación interactiva de partículas con imagen, vídeo y detección corporal por cámara." />
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #07080b;
+      font-family: system-ui, -apple-system, sans-serif;
+      color: #fff;
+    }
+    body.cursor-hidden,
+    body.cursor-hidden * {
+      cursor: none !important;
+    }
+    canvas#gl {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+    video#cam,
+    video#mediaVideo {
+      display: none;
+    }
+
+    #hud {
+      position: fixed;
+      left: 16px;
+      bottom: 16px;
+      z-index: 20;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 9px;
+      max-width: calc(100vw - 32px);
+      background: rgba(10, 12, 16, 0.8);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      padding: 10px 14px;
+      border-radius: 12px;
+      backdrop-filter: blur(8px);
+      transition: opacity 0.25s ease;
+    }
+    body.cursor-hidden #hud {
+      opacity: 0;
+      pointer-events: none;
+    }
+    button, label.btn, select {
+      background: rgba(255, 255, 255, 0.12);
+      color: #fff;
+      border: 1px solid rgba(255, 255, 255, 0.24);
+      padding: 7px 12px;
+      border-radius: 8px;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    select option {
+      background: #11141a;
+      color: #fff;
+    }
+    button:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    button:hover:not(:disabled), label.btn:hover {
+      background: rgba(255, 255, 255, 0.22);
+    }
+    input[type="file"] { display: none; }
+    #status {
+      flex: 1 1 100%;
+      font-size: 12px;
+      color: rgba(255, 255, 255, 0.8);
+    }
+  </style>
+</head>
+<body>
+  <video id="cam" playsinline autoplay muted></video>
+  <video id="mediaVideo" playsinline muted loop crossorigin="anonymous"></video>
+  <canvas id="gl"></canvas>
+
+  <div id="hud">
+    <label class="btn" for="mediaInput">Cargar imagen / vídeo</label>
+    <input id="mediaInput" type="file" accept="image/*,video/*" />
+    <button id="btnPlayPause" disabled>Pausar vídeo</button>
+    <button id="btnLoop" disabled>Bucle: ON</button>
+    <button id="btnShare">Compartir enlace</button>
+    <button id="btnCam">Activar cámara</button>
+    <select id="delegateMode" aria-label="Ejecución de pose">
+      <option value="GPU" selected>Pose GPU</option>
+      <option value="CPU">Pose CPU</option>
+    </select>
+    <button id="btnFullscreen">Pantalla completa (F)</button>
+    <button id="btnHud">Ocultar HUD (H)</button>
+    <span id="status">Estado: Sin persona (rotación lenta) · Medio: inicial</span>
+  </div>
+
+  <script type="module">
+    import * as THREE from 'https://unpkg.com/three@0.169.0/build/three.module.js';
+    import { PoseLandmarker, FilesetResolver } from 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs';
+
+    const INITIAL_IMAGE_SRC = './obra.jpg';
+    const IMAGE_MAX_DIM = 360;
+    const IMAGE_STEP = 2;
+    const VIDEO_MAX_DIM = 180;
+    const VIDEO_STEP = 3;
+
+    const canvas = document.getElementById('gl');
+    const camVideo = document.getElementById('cam');
+    const mediaVideo = document.getElementById('mediaVideo');
+    const statusEl = document.getElementById('status');
+    const btnPlayPause = document.getElementById('btnPlayPause');
+    const btnLoop = document.getElementById('btnLoop');
+    const btnShare = document.getElementById('btnShare');
+    const delegateSelect = document.getElementById('delegateMode');
+
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(45, innerWidth / innerHeight, 0.1, 100);
+    camera.position.z = 3.4;
+
+    const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance' });
+    renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+    renderer.setSize(innerWidth, innerHeight);
+
+    const uniforms = {
+      uTime: { value: 0 },
+      uScatter: { value: 0 },
+      uPersonActive: { value: 0 },
+      uPixelRatio: { value: renderer.getPixelRatio() }
+    };
+
+    const vertexShader = `
+      uniform float uTime;
+      uniform float uScatter;
+      uniform float uPersonActive;
+      uniform float uPixelRatio;
+
+      attribute vec3 aTarget;
+      attribute vec3 aColor;
+      attribute float aSeed;
+
+      varying vec3 vColor;
+
+      vec3 hash3(float n) {
+        return fract(sin(vec3(n, n + 1.0, n + 2.0)) * 43758.5453123);
+      }
+
+      void main() {
+        vColor = aColor;
+        vec3 pos = aTarget;
+
+        vec3 rnd = hash3(aSeed) - 0.5;
+        vec3 dir = normalize(rnd + vec3(0.0001));
+
+        pos += dir * (0.02 + 0.03 * uPersonActive) * sin(uTime * 1.5 + aSeed * 6.2831);
+        pos += dir * uScatter * 2.35;
+
+        vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0);
+        gl_Position = projectionMatrix * mvPosition;
+        float sizeBoost = 1.0 + uScatter * 0.45;
+        gl_PointSize = (9.5 * sizeBoost * uPixelRatio) / max(-mvPosition.z, 0.25);
+      }
+    `;
+
+    const fragmentShader = `
+      varying vec3 vColor;
+      void main() {
+        vec2 c = gl_PointCoord - 0.5;
+        if (dot(c, c) > 0.25) discard;
+        gl_FragColor = vec4(vColor, 0.95);
+      }
+    `;
+
+    const pivot = new THREE.Group();
+    scene.add(pivot);
+
+    let points = null;
+    let seedsCache = null;
+    let mediaMode = 'image';
+    let activeObjectUrl = null;
+    let sharedMediaUrl = null;
+    let lastSampledVideoTime = -1;
+    let statusBase = 'Medio: imagen';
+
+    const sampleCanvas = document.createElement('canvas');
+    const sampleCtx = sampleCanvas.getContext('2d', { willReadFrequently: true });
+
+    function extractParticlesFromSource(source, width, height, maxDim, step) {
+      const scale = Math.min(1, maxDim / Math.max(width, height));
+      const w = Math.max(1, Math.round(width * scale));
+      const h = Math.max(1, Math.round(height * scale));
+
+      sampleCanvas.width = w;
+      sampleCanvas.height = h;
+      sampleCtx.drawImage(source, 0, 0, w, h);
+      const { data } = sampleCtx.getImageData(0, 0, w, h);
+
+      const targets = [];
+      const colors = [];
+      const seeds = [];
+
+      for (let y = 0; y < h; y += step) {
+        for (let x = 0; x < w; x += step) {
+          const i = (y * w + x) * 4;
+          const a = data[i + 3] / 255;
+          if (a < 0.15) continue;
+
+          const r = data[i] / 255;
+          const g = data[i + 1] / 255;
+          const b = data[i + 2] / 255;
+          const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+
+          const nx = (x / w - 0.5) * 2.25;
+          const ny = -(y / h - 0.5) * 2.25 * (h / w);
+          const nz = (lum - 0.5) * 0.5;
+
+          targets.push(nx, ny, nz);
+          colors.push(r, g, b);
+          seeds.push(Math.random());
+        }
+      }
+
+      return {
+        targets: new Float32Array(targets),
+        colors: new Float32Array(colors),
+        seeds: new Float32Array(seeds)
+      };
+    }
+
+    function setParticlesData(targets, colors, seeds) {
+      const countChanged = !points || points.geometry.attributes.aTarget.count !== targets.length / 3;
+
+      if (countChanged) {
+        if (points) {
+          points.geometry.dispose();
+          points.material.dispose();
+          pivot.remove(points);
+        }
+
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.BufferAttribute(targets, 3));
+        geo.setAttribute('aTarget', new THREE.BufferAttribute(targets, 3));
+        geo.setAttribute('aColor', new THREE.BufferAttribute(colors, 3));
+        geo.setAttribute('aSeed', new THREE.BufferAttribute(seeds, 1));
+
+        const mat = new THREE.ShaderMaterial({
+          uniforms,
+          vertexShader,
+          fragmentShader,
+          transparent: true,
+          depthWrite: false
+        });
+
+        points = new THREE.Points(geo, mat);
+        pivot.add(points);
+        seedsCache = seeds;
+      } else {
+        const attrTarget = points.geometry.attributes.aTarget;
+        const attrColor = points.geometry.attributes.aColor;
+        attrTarget.copyArray(targets);
+        attrColor.copyArray(colors);
+        attrTarget.needsUpdate = true;
+        attrColor.needsUpdate = true;
+      }
+    }
+
+    function cleanupObjectUrl() {
+      if (activeObjectUrl) {
+        URL.revokeObjectURL(activeObjectUrl);
+        activeObjectUrl = null;
+      }
+    }
+
+    function loadImageSource(src, isObjectUrl = false) {
+      mediaMode = 'image';
+      mediaVideo.pause();
+      mediaVideo.removeAttribute('src');
+      mediaVideo.load();
+      btnPlayPause.disabled = true;
+      btnLoop.disabled = true;
+
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = () => {
+        const { targets, colors, seeds } = extractParticlesFromSource(
+          img,
+          img.naturalWidth || img.width,
+          img.naturalHeight || img.height,
+          IMAGE_MAX_DIM,
+          IMAGE_STEP
+        );
+        setParticlesData(targets, colors, seeds);
+        statusBase = 'Medio: imagen';
+        if (isObjectUrl) cleanupObjectUrl();
+      };
+      img.src = src;
+    }
+
+    function loadVideoSource(url) {
+      mediaMode = 'video';
+      lastSampledVideoTime = -1;
+      mediaVideo.src = url;
+      mediaVideo.loop = true;
+      btnLoop.textContent = 'Bucle: ON';
+      btnPlayPause.disabled = false;
+      btnLoop.disabled = false;
+
+      mediaVideo.onloadedmetadata = async () => {
+        try {
+          await mediaVideo.play();
+          btnPlayPause.textContent = 'Pausar vídeo';
+          statusBase = 'Medio: vídeo';
+        } catch {
+          btnPlayPause.textContent = 'Reproducir vídeo';
+          statusBase = 'Medio: vídeo (pausado)';
+        }
+      };
+    }
+
+    function getShareUrl() {
+      const url = new URL(location.href);
+      if (sharedMediaUrl) {
+        url.searchParams.set('media', sharedMediaUrl);
+      } else {
+        url.searchParams.delete('media');
+      }
+      return url.toString();
+    }
+
+    async function copyFallback(text) {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+      const input = document.createElement('input');
+      input.value = text;
+      document.body.appendChild(input);
+      input.select();
+      const ok = document.execCommand('copy');
+      input.remove();
+      return ok;
+    }
+
+    btnShare.addEventListener('click', async () => {
+      const shareUrl = getShareUrl();
+      try {
+        if (navigator.share) {
+          await navigator.share({
+            title: document.title,
+            text: 'Abre la instalación interactiva en el navegador:',
+            url: shareUrl
+          });
+          statusEl.textContent = 'Enlace compartido.';
+          return;
+        }
+        if (await copyFallback(shareUrl)) {
+          statusEl.textContent = `Enlace copiado: ${shareUrl}`;
+        } else {
+          statusEl.textContent = `Copia este enlace: ${shareUrl}`;
+        }
+      } catch (err) {
+        if (err?.name !== 'AbortError') {
+          statusEl.textContent = `Enlace listo: ${shareUrl}`;
+        }
+      }
+    });
+
+    const queryMedia = new URL(location.href).searchParams.get('media');
+    if (queryMedia && /^https?:\/\//i.test(queryMedia)) {
+      sharedMediaUrl = queryMedia;
+      if (/\.(mp4|webm|ogg|mov)(\?|$)/i.test(queryMedia)) {
+        loadVideoSource(queryMedia);
+      } else {
+        loadImageSource(queryMedia, false);
+      }
+    } else {
+      const initialImg = new Image();
+      initialImg.onload = () => {
+        if (mediaMode === 'image') {
+          const { targets, colors, seeds } = extractParticlesFromSource(
+            initialImg,
+            initialImg.naturalWidth || initialImg.width,
+            initialImg.naturalHeight || initialImg.height,
+            IMAGE_MAX_DIM,
+            IMAGE_STEP
+          );
+          setParticlesData(targets, colors, seeds);
+        }
+      };
+      initialImg.src = INITIAL_IMAGE_SRC;
+    }
+
+    document.getElementById('mediaInput').addEventListener('change', (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      cleanupObjectUrl();
+      sharedMediaUrl = null;
+      const url = URL.createObjectURL(file);
+      activeObjectUrl = url;
+
+      if (file.type.startsWith('video/')) {
+        loadVideoSource(url);
+      } else {
+        loadImageSource(url, true);
+      }
+    });
+
+    btnPlayPause.addEventListener('click', async () => {
+      if (mediaMode !== 'video') return;
+      if (mediaVideo.paused) {
+        await mediaVideo.play();
+        btnPlayPause.textContent = 'Pausar vídeo';
+      } else {
+        mediaVideo.pause();
+        btnPlayPause.textContent = 'Reproducir vídeo';
+      }
+    });
+
+    btnLoop.addEventListener('click', () => {
+      mediaVideo.loop = !mediaVideo.loop;
+      btnLoop.textContent = `Bucle: ${mediaVideo.loop ? 'ON' : 'OFF'}`;
+    });
+
+    function sampleVideoFrameIfNeeded() {
+      if (mediaMode !== 'video' || mediaVideo.readyState < 2) return;
+      if (Math.abs(mediaVideo.currentTime - lastSampledVideoTime) < 1 / 24) return;
+      lastSampledVideoTime = mediaVideo.currentTime;
+
+      const { targets, colors } = extractParticlesFromSource(
+        mediaVideo,
+        mediaVideo.videoWidth,
+        mediaVideo.videoHeight,
+        VIDEO_MAX_DIM,
+        VIDEO_STEP
+      );
+      const seeds = seedsCache && seedsCache.length === targets.length / 3
+        ? seedsCache
+        : new Float32Array(targets.length / 3).map(() => Math.random());
+      setParticlesData(targets, colors, seeds);
+    }
+
+    let cursorTimer = null;
+    let forceHideHud = false;
+
+    function applyHudState() {
+      document.body.classList.toggle('cursor-hidden', forceHideHud);
+    }
+    function wakeCursorTemporarily() {
+      if (forceHideHud) return;
+      document.body.classList.remove('cursor-hidden');
+      clearTimeout(cursorTimer);
+      cursorTimer = setTimeout(() => {
+        if (!forceHideHud) document.body.classList.add('cursor-hidden');
+      }, 1800);
+    }
+
+    window.addEventListener('mousemove', wakeCursorTemporarily);
+    window.addEventListener('mousedown', wakeCursorTemporarily);
+    wakeCursorTemporarily();
+
+    async function toggleFullscreen() {
+      if (!document.fullscreenElement) {
+        await document.documentElement.requestFullscreen?.();
+        forceHideHud = true;
+        applyHudState();
+      } else {
+        await document.exitFullscreen?.();
+        forceHideHud = false;
+        applyHudState();
+        wakeCursorTemporarily();
+      }
+    }
+
+    document.getElementById('btnFullscreen').onclick = toggleFullscreen;
+    document.getElementById('btnHud').onclick = () => {
+      forceHideHud = !forceHideHud;
+      applyHudState();
+      if (!forceHideHud) wakeCursorTemporarily();
+    };
+
+    window.addEventListener('keydown', (e) => {
+      const k = e.key.toLowerCase();
+      if (k === 'f') toggleFullscreen();
+      if (k === 'h') {
+        forceHideHud = !forceHideHud;
+        applyHudState();
+        if (!forceHideHud) wakeCursorTemporarily();
+      }
+    });
+
+    let poseLandmarker = null;
+    let activeDelegate = null;
+    let currentStream = null;
+    let cameraRunning = false;
+    let lastVideoTime = -1;
+
+    let personDetected = false;
+    let lostFrames = 0;
+    const targetPersonPos = new THREE.Vector3(0, 0, 0);
+    let targetScatter = 0;
+
+    async function ensurePoseLandmarker(delegate) {
+      if (poseLandmarker && activeDelegate === delegate) return;
+      if (poseLandmarker) {
+        poseLandmarker.close();
+        poseLandmarker = null;
+      }
+
+      const vision = await FilesetResolver.forVisionTasks(
+        'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm'
+      );
+
+      poseLandmarker = await PoseLandmarker.createFromOptions(vision, {
+        baseOptions: {
+          modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task',
+          delegate
+        },
+        runningMode: 'VIDEO',
+        numPoses: 1,
+        minPoseDetectionConfidence: 0.5,
+        minPosePresenceConfidence: 0.5,
+        minTrackingConfidence: 0.5
+      });
+      activeDelegate = delegate;
+    }
+
+    async function startCamera() {
+      const delegate = delegateSelect.value;
+      statusEl.textContent = `Estado: Cargando cámara (${delegate})...`;
+      await ensurePoseLandmarker(delegate);
+
+      if (currentStream) {
+        currentStream.getTracks().forEach((t) => t.stop());
+      }
+
+      currentStream = await navigator.mediaDevices.getUserMedia({
+        video: { width: 640, height: 480, facingMode: 'user' },
+        audio: false
+      });
+
+      camVideo.srcObject = currentStream;
+      await camVideo.play();
+      lastVideoTime = -1;
+      cameraRunning = true;
+    }
+
+    document.getElementById('btnCam').onclick = () => {
+      startCamera().catch((err) => {
+        statusEl.textContent = 'Error de cámara: ' + err.message;
+      });
+    };
+
+    delegateSelect.onchange = () => {
+      if (cameraRunning) startCamera().catch((err) => (statusEl.textContent = 'Error: ' + err.message));
+    };
+
+    function updatePose() {
+      if (!cameraRunning || !poseLandmarker || camVideo.readyState < 2) return;
+      if (camVideo.currentTime === lastVideoTime) return;
+      lastVideoTime = camVideo.currentTime;
+
+      const res = poseLandmarker.detectForVideo(camVideo, performance.now());
+      const lm = res.landmarks?.[0];
+
+      if (lm && lm.length >= 17) {
+        personDetected = true;
+        lostFrames = 0;
+
+        const leftShoulder = lm[11];
+        const rightShoulder = lm[12];
+        const leftWrist = lm[15];
+        const rightWrist = lm[16];
+
+        const centerX = 1.0 - (leftShoulder.x + rightShoulder.x) * 0.5;
+        const centerY = (leftShoulder.y + rightShoulder.y) * 0.5;
+
+        targetPersonPos.x = (centerX - 0.5) * 2.6;
+        targetPersonPos.y = -(centerY - 0.5) * 1.8;
+        targetPersonPos.z = 0;
+
+        const shoulderSpan = Math.hypot(leftShoulder.x - rightShoulder.x, leftShoulder.y - rightShoulder.y) || 0.15;
+        const wristSpan = Math.hypot(leftWrist.x - rightWrist.x, leftWrist.y - rightWrist.y);
+        const ratio = wristSpan / shoulderSpan;
+
+        targetScatter = Math.max(0, Math.min(1, (ratio - 2.1) / 1.1));
+      } else {
+        lostFrames++;
+        if (lostFrames > 18) {
+          personDetected = false;
+          targetScatter = 0;
+          targetPersonPos.set(0, 0, 0);
+        }
+      }
+    }
+
+    window.addEventListener('resize', () => {
+      camera.aspect = innerWidth / innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+      renderer.setSize(innerWidth, innerHeight);
+      uniforms.uPixelRatio.value = renderer.getPixelRatio();
+    });
+
+    const clock = new THREE.Clock();
+    (function animate() {
+      requestAnimationFrame(animate);
+      const dt = Math.min(clock.getDelta(), 0.05);
+      uniforms.uTime.value += dt;
+
+      sampleVideoFrameIfNeeded();
+      updatePose();
+
+      if (!personDetected) {
+        uniforms.uPersonActive.value += (0 - uniforms.uPersonActive.value) * 0.05;
+        targetScatter = 0;
+        pivot.position.lerp(new THREE.Vector3(0, 0, 0), 0.05);
+        pivot.rotation.x += (0 - pivot.rotation.x) * 0.05;
+        pivot.rotation.y += dt * 0.22;
+        statusEl.textContent = `Estado: Sin persona (reunido · rotación lenta) · ${statusBase}`;
+      } else {
+        uniforms.uPersonActive.value += (1 - uniforms.uPersonActive.value) * 0.08;
+        pivot.position.lerp(targetPersonPos, 0.09);
+        pivot.rotation.y += (0 - pivot.rotation.y) * 0.06;
+        pivot.rotation.x += (0 - pivot.rotation.x) * 0.06;
+        const modeText = targetScatter > 0.35
+          ? 'Persona detectada · Brazos abiertos (dispersando)'
+          : 'Persona detectada · Siguiendo movimiento';
+        statusEl.textContent = `Estado: ${modeText} · ${statusBase}`;
+      }
+
+      uniforms.uScatter.value += (targetScatter - uniforms.uScatter.value) * 0.08;
+      renderer.render(scene, camera);
+    })();
+  </script>
+</body>
+</html>
